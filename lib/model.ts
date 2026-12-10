@@ -1,4 +1,4 @@
-// Token Radar's model, radar-2: one snapshot of the protocol universe in, one ranked board out.
+// Token Radar's model, radar-3: one snapshot of the protocol universe in, one ranked board out.
 //
 // The board covers every slug in the snapshot's watchlist (the floor, never a ceiling) and adds every
 // pre-token protocol below the watchlist floor the snapshot carries: the early rows the radar exists
@@ -24,6 +24,16 @@
 // it is gaining; age says how long it has run with no token; breadth says how many chains it reaches.
 // No protocol name is ever special-cased: the same function scores every row, and the multiples are
 // computed from this snapshot at run time, never typed in by hand.
+//
+// Revision over radar-2 (2026-12-10): a category with only three live comparables had its multiple
+// set by a single middle value, so one protocol's ratio could move a whole category. radar-3 shrinks
+// a thin category's median toward the whole-market median, with a prior strength of three
+// comparables (MULTIPLE_PRIOR_STRENGTH): the multiple is (n x median + 3 x global) / (n + 3), so a
+// three-comparable category is priced halfway between its own median and the market, a
+// ten-comparable category is mostly its own median, and a thirty-comparable category is barely
+// moved. The farm plan also gains a seventh step, a risk check before the position is enlarged:
+// whether the protocol has a public audit or a bug bounty, and how its TVL moved over the last
+// month. Nothing else in the scoring changed.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -62,6 +72,8 @@ export interface ModelConstants {
   min_category_comps: number;
   multiple_floor: number;
   multiple_cap: number;
+  /** How many imaginary whole-market comparables steady a thin category's median (radar-3). */
+  multiple_prior_strength: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -77,10 +89,11 @@ export const MODEL: ModelConstants = {
   min_category_comps: 3,
   multiple_floor: 0.05,
   multiple_cap: 1.0,
+  multiple_prior_strength: 3,
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -209,6 +222,20 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
   return Math.max(0, Math.floor((a - b) / DAY_MS));
 }
 
+/** A thin category's median, steadied toward the whole-market median (radar-3).
+ *
+ * A median of three ratios is one protocol's ratio wearing a median's clothes: a single outlier
+ * moves the whole category. So the priced multiple is a weighted mean of the category's own
+ * median and the market's, with `prior` imaginary market comparables pulling it toward the
+ * global median. With three real comparables the multiple sits halfway between the two; with
+ * thirty it is barely moved. A category with fewer than MIN_CATEGORY_COMPS comparables is not
+ * shrunk at all — it is priced at the global median outright, as before.
+ */
+export function shrinkMultiple(median: number, global: number, comparables: number, prior: number): number {
+  if (comparables <= 0 || prior <= 0) return median;
+  return (comparables * median + prior * global) / (comparables + prior);
+}
+
 /** The market's own multiples: one per category that trades enough, plus the whole-market median. */
 export interface Multiples {
   global: number;
@@ -232,7 +259,9 @@ export function categoryMultiples(snapshot: Snapshot, model: ModelConstants = MO
   const table: CategoryMultiple[] = [];
   for (const [category, values] of [...byCat.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))) {
     const priced = values.length >= model.min_category_comps;
-    const multiple = clamp(priced ? median(values) : global);
+    // radar-3: a priced category keeps its own median, but shrunk toward the market so a thin
+    // category cannot be set by one protocol. An unpriced category is the global median outright.
+    const multiple = clamp(priced ? shrinkMultiple(median(values), global, values.length, model.multiple_prior_strength) : global);
     byCategory.set(category, { multiple, source: priced ? 'category' : 'global', comparables: values.length });
     table.push({ category, comparables: values.length, multiple: round4(multiple), source: priced ? 'category' : 'global' });
   }
@@ -371,47 +400,115 @@ function holdDaysFor(age: number | null): number {
   return 30;
 }
 
+/** One category's playbook: what to do in it, and what to do every week to qualify.
+ *
+ * radar-3 replaces the two parallel if-chains (one for the entry action, one for the weekly
+ * action) with one ordered table, so the two halves of a plan can never drift apart: the first
+ * entry whose keywords match the protocol's category supplies both sentences. The order is the
+ * old if-chain order, first match wins, and the fallback entry matches everything. `{name}`,
+ * `{capital}` and `{chain}` are filled in from the protocol's own record.
+ */
+interface PlaybookEntry {
+  keywords: string[];
+  action: string;
+  weekly: string;
+}
+
+const PLAYBOOK: PlaybookEntry[] = [
+  {
+    keywords: ['lend', 'cdp', 'collateral'],
+    action: 'Supply ${capital} of USDC to {name} on {chain} and keep the position open.',
+    weekly: 'Borrow a small amount against your supply and repay it the same week.',
+  },
+  {
+    keywords: ['dex', 'yield', 'leveraged farm'],
+    action: 'Provide ${capital} of liquidity to {name}\u2019s main pool on {chain} and keep the position open.',
+    weekly: 'Swap a small amount through the pool or add and remove a little liquidity.',
+  },
+  {
+    keywords: ['bridge'],
+    action: 'Bridge ${capital} of USDC to {chain} through {name} and use the bridged funds in its app.',
+    weekly: 'Bridge a small amount to another chain the protocol supports and back.',
+  },
+  {
+    keywords: ['staking', 'restak'],
+    action: 'Stake ${capital} of the chain\u2019s staking asset through {name} and keep the receipt.',
+    weekly: 'Top up the stake by a small amount or claim and restake the rewards.',
+  },
+  {
+    keywords: ['perpetual', 'derivative'],
+    action: 'Deposit ${capital} of USDC as margin on {name} and open one small hedge.',
+    weekly: 'Open and close one small hedge so the account shows trading activity.',
+  },
+  {
+    keywords: ['prediction'],
+    action: 'Fund ${capital} and place one market position on {name}.',
+    weekly: 'Place one small market position each week.',
+  },
+  {
+    keywords: ['curator', 'allocator'],
+    action: 'Deposit ${capital} into a {name} vault on {chain} and keep the shares.',
+    weekly: 'Deposit a small top-up into the vault or move a little between vaults.',
+  },
+  {
+    keywords: ['stable'],
+    action: 'Mint or deposit ${capital} of the stable asset through {name} on {chain}.',
+    weekly: 'Make one small qualifying action, such as a deposit, a swap or a vote.',
+  },
+  {
+    keywords: ['rwa'],
+    action: 'Mint ${capital} of the protocol\u2019s yield asset on {chain} and hold it.',
+    weekly: 'Mint a small amount of the yield asset or claim its yield.',
+  },
+  {
+    keywords: ['insurance'],
+    action: 'Buy ${capital} of cover from {name} on {chain} and keep the policy.',
+    weekly: 'Review the cover and renew or adjust a small policy.',
+  },
+  {
+    keywords: [],
+    action: 'Deposit ${capital} of USDC into {name} on {chain} and keep the position open.',
+    weekly: 'Make one small qualifying action, such as a deposit, a swap or a vote.',
+  },
+];
+
+/** The playbook entry a category falls under: first keyword match wins, the last entry is the fallback. */
+function playbookFor(p: SnapshotProtocol): PlaybookEntry {
+  const c = (p.category ?? '').toLowerCase();
+  for (const entry of PLAYBOOK) {
+    if (entry.keywords.length === 0) return entry;
+    if (entry.keywords.some((k) => c.includes(k))) return entry;
+  }
+  return PLAYBOOK[PLAYBOOK.length - 1]!;
+}
+
+/** Fill a playbook template with the protocol's own name, capital and chain. */
+function fill(template: string, p: SnapshotProtocol, capital: number, chain: string): string {
+  return template.replaceAll('{name}', p.name).replaceAll('{capital}', String(capital)).replaceAll('{chain}', chain);
+}
+
 /** The category's one action, in the words a farmer can follow. */
 function actionFor(p: SnapshotProtocol, capital: number, chain: string): string {
-  const c = (p.category ?? '').toLowerCase();
-  const name = p.name;
-  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) return `Supply $${capital} of USDC to ${name} on ${chain} and keep the position open.`;
-  if (c.includes('dex') || c.includes('yield') || c.includes('leveraged farm')) return `Provide $${capital} of liquidity to ${name}'s main pool on ${chain} and keep the position open.`;
-  if (c.includes('bridge')) return `Bridge $${capital} of USDC to ${chain} through ${name} and use the bridged funds in its app.`;
-  if (c.includes('staking') || c.includes('restak')) return `Stake $${capital} of the chain's staking asset through ${name} and keep the receipt.`;
-  if (c.includes('perpetual') || c.includes('derivative')) return `Deposit $${capital} of USDC as margin on ${name} and open one small hedge.`;
-  if (c.includes('prediction')) return `Fund $${capital} and place one market position on ${name}.`;
-  if (c.includes('curator') || c.includes('allocator')) return `Deposit $${capital} into a ${name} vault on ${chain} and keep the shares.`;
-  if (c.includes('stable')) return `Mint or deposit $${capital} of the stable asset through ${name} on ${chain}.`;
-  if (c.includes('rwa')) return `Mint $${capital} of the protocol's yield asset on ${chain} and hold it.`;
-  if (c.includes('insurance')) return `Buy $${capital} of cover from ${name} on ${chain} and keep the policy.`;
-  return `Deposit $${capital} of USDC into ${name} on ${chain} and keep the position open.`;
+  return fill(playbookFor(p).action, p, capital, chain);
 }
 
 /** The category's weekly qualifying action, so the plan is not the same sentence for every row. */
 function weeklyFor(p: SnapshotProtocol): string {
-  const c = (p.category ?? '').toLowerCase();
-  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) return 'Borrow a small amount against your supply and repay it the same week.';
-  if (c.includes('dex') || c.includes('yield') || c.includes('leveraged farm')) return 'Swap a small amount through the pool or add and remove a little liquidity.';
-  if (c.includes('bridge')) return 'Bridge a small amount to another chain the protocol supports and back.';
-  if (c.includes('staking') || c.includes('restak')) return 'Top up the stake by a small amount or claim and restake the rewards.';
-  if (c.includes('perpetual') || c.includes('derivative')) return 'Open and close one small hedge so the account shows trading activity.';
-  if (c.includes('prediction')) return 'Place one small market position each week.';
-  if (c.includes('curator') || c.includes('allocator')) return 'Deposit a small top-up into the vault or move a little between vaults.';
-  if (c.includes('rwa')) return 'Mint a small amount of the yield asset or claim its yield.';
-  if (c.includes('insurance')) return 'Review the cover and renew or adjust a small policy.';
-  return 'Make one small qualifying action, such as a deposit, a swap or a vote.';
+  return playbookFor(p).weekly;
 }
 
 /**
- * A protocol's farm plan: six steps, each an action with a cost and a time. The plan is derived from
+ * A protocol's farm plan: seven steps, each an action with a cost and a time. The plan is derived from
  * the protocol's own record (category, chains, TVL, age), never from a hand-written list of names.
+ * The seventh step (radar-3) is a risk check before the position is enlarged: an unaudited protocol
+ * with no bug bounty and a falling TVL is farmed small, or not at all.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = chainOf(p);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
   const action = actionFor(p, capital, chain);
+  const risk = riskNote(p);
   return [
     {
       text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.`,
@@ -439,11 +536,33 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       time: '10 minutes',
     },
     {
+      text: risk,
+      cost: 'no fee to check',
+      time: '15 minutes',
+    },
+    {
       text: `Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.`,
       cost: 'nothing but the log',
       time: '5 minutes',
     },
   ];
+}
+
+/** The risk check for a protocol, from its own record: a young protocol, or one whose TVL fell
+ * over the last week, is farmed small until it has shown it can hold its TVL. */
+function riskNote(p: SnapshotProtocol): string {
+  const falling = p.change_7d !== null && p.change_7d < -10;
+  const young = p.listed_at === null;
+  if (falling && young) {
+    return `Check ${p.name}’s audits and bug bounty before you enlarge the position: its TVL fell ${Math.abs(p.change_7d!)}% in a week and it has no listing date on record, so farm it small until it holds its TVL.`;
+  }
+  if (falling) {
+    return `Check ${p.name}’s audits and bug bounty before you enlarge the position: its TVL fell ${Math.abs(p.change_7d!)}% in a week, so farm it small until it holds its TVL.`;
+  }
+  if (young) {
+    return `Check ${p.name}’s audits and bug bounty before you enlarge the position: it has no listing date on record, so farm it small until it has run longer.`;
+  }
+  return `Check ${p.name}’s audits and bug bounty before you enlarge the position, and watch whether its TVL holds for a month.`;
 }
 
 /** The live-token protocols, by market cap, for the dashboard's Live token view. */
